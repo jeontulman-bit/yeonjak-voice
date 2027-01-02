@@ -1124,6 +1124,8 @@
   var LASER_TRAIL_BASE_LINE_PX = 4;    // 확대 1배에서의 잔상 선 두께 기준 (4px)
   var LASER_TRAIL_MIN_LINE_PX = 1.5;   // 최소 선 두께 기준 (1.5px)
   var LASER_TRAIL_HOLD_MAX_PTS = 1200; // 궤적 유지(hold) 중 보관하는 최대 포인트 수 (일반은 240)
+  var HELD_MAX_PTS = 1200;             // 유지 필기 스냅샷(/held.json)에 담는 최대 포인트 수 (4자리 반올림 → 약 17KB 이하)
+  var HELD_SEND_MIN_MS = 600;          // 유지 중 한 획을 그리는 동안 스냅샷을 다시 올리는 최소 간격
   var PTR_BATCH_MAX_PTS = 60;          // 포인터 PUT 한 번에 싣는 중간 좌표 최대 개수 (점 쌍 기준, 60쌍 ≈ 1KB 이하)
   var PTR_BATCH_MIN_STEP = 0.0015;     // 아주 촘촘한 샘플은 정규화 거리 이 값 미만이면 배치에서 생략
   var PTR_BATCH_MAX_QUEUE = 600;       // 아직 못 보낸 배치 숫자 개수의 안전 상한
@@ -1157,11 +1159,18 @@
   var trailPoints = [];           // 레이저 잔상 포인트 { x, y, t } 또는 null(획 끊김)
   var trailLastOn = false;        // 현재 획이 이어지는 중인지
   var trailRaf = null;            // 잔상 rAF 루프 핸들 (없을 때만 새로 시작)
+  var trailSizeRetry = 0;         // 이미지가 자리 잡기 전(무대 크기 0) 잔상 재그리기 재시도 횟수
   var trailHoldMode = false;      // 궤적 유지(hold) 모드: 새 포인트를 held 로 표시해 페이드 없이 남긴다
   var localHoldActive = false;    // 발표자: Ctrl 키 또는 S펜 옆 버튼으로 궤적을 유지 중인지
   var holdCtrlDown = false;       // 발표자: Ctrl 키 눌림 상태
   var holdPenDown = false;        // 발표자: S펜 옆 버튼 눌림 상태
   var remoteHoldActive = false;   // 시청자: 발표자가 보낸 h:1 유지 상태
+  var heldStrokes = [];           // 발표자: 유지(h:1) 중인 획들 — 획마다 [x,y,x,y,...] 평평한 배열
+  var heldOpenStroke = false;     // 발표자: 마지막 획을 아직 펜을 내려 그리는 중인지
+  var heldPointCount = 0;         // 발표자: heldStrokes 에 담긴 포인트 수 합계
+  var heldSend = { ver: 0, last: 0, timer: null, inflight: false, inflightAt: 0, dirty: false, want: false, retryTimer: null, retryCount: 0, onServerActive: false, force: false };
+  var heldRemote = { active: false, page: -1, ver: 0, n: 0 }; // 시청자: 반영한 유지 스냅샷 상태
+  var heldLiveCount = 0;          // 시청자: 현재 유지 세션에서 실시간 pts 로 그린 유지 포인트 수
   var fetchPollFails = 0;         // 연속 fetch 폴링 실패 횟수
   var fetchPollOffUntil = 0;      // fetch 폴링 잠시 중단 종료 시각(ms)
   var myIdx = 0;
@@ -1427,6 +1436,7 @@
   function evaluateViewerLock() {
     var locked = isViewerLocked();
     if (viewerLockOverlay) viewerLockOverlay.classList.toggle('hidden', !locked);
+    if (locked && !isPresenter) heldResetRemoteView(); // 잠기면 유지 필기도 화면에서 감춘다
     if (locked && VOICE.room) {
       try { disconnectVoice(); } catch (e) {}
     }
@@ -1786,6 +1796,7 @@
     setZoomTransition(false);
     resetZoom();
     clearLaserTrail();
+    if (isPresenter) heldClearLocal(); // 페이지가 바뀌면 유지 필기 스냅샷도 지운다(이전 페이지 필기가 남지 않게)
     viewApplied = { s: 0, cx: -1, cy: -1, ts: -1 };
     applyZoom();
     if (isPresenter) viewSend.lastKey = '';
@@ -2039,7 +2050,16 @@
     }
     if (firstKeep > 0) trailPoints.splice(0, firstKeep);
     while (trailPoints.length > 0 && trailPoints[trailPoints.length - 1] === null) trailPoints.pop();
-    if (!trailCanvasSizeOk()) { trailRaf = null; return; }
+    if (!trailCanvasSizeOk()) {
+      trailRaf = null;
+      // 이미지가 아직 로드되기 전이라 무대 크기가 0 일 수 있다 — 잔상이 남아 있으면 잠시 뒤 다시 그린다
+      if (trailPoints.length > 0 && trailSizeRetry < 120) {
+        trailSizeRetry++;
+        try { trailRaf = requestAnimationFrame(trailFrame); } catch (err3) { trailRaf = null; }
+      }
+      return;
+    }
+    trailSizeRetry = 0;
     var w = imgWrap.offsetWidth, h = imgWrap.offsetHeight;
     trailCtx.clearRect(0, 0, w, h);
     if (trailPoints.length > 0) {
@@ -2089,6 +2109,16 @@
     if (!(last && last.t && Math.abs(last.x - nx) < 0.0008 && Math.abs(last.y - ny) < 0.0008)) {
       // 같은 자리 중복 포인트는 생략하고, 그 밖의 움직임은 바로 궤적에 넣는다
       trailPoints.push({ x: nx, y: ny, t: now, held: trailHoldMode });
+      if (trailHoldMode && !isPresenter) heldLiveCount++; // 시청자: 실시간으로 받은 유지 포인트 수
+      if (trailHoldMode && isPresenter) {
+        // 발표자: 유지 중인 점을 획별로 모아 둔다(중간 입장 시청자용 /held.json 스냅샷)
+        if (!heldOpenStroke || heldStrokes.length === 0) { heldStrokes.push([]); heldOpenStroke = true; }
+        var hstr = heldStrokes[heldStrokes.length - 1];
+        hstr.push(Math.round(nx * 10000) / 10000, Math.round(ny * 10000) / 10000);
+        heldPointCount++;
+        heldPrune();
+        heldSchedule();
+      }
     }
     var maxTrailPts = trailHoldMode ? LASER_TRAIL_HOLD_MAX_PTS : 240;
     if (trailPoints.length > maxTrailPts) trailPoints.splice(0, trailPoints.length - maxTrailPts);
@@ -2098,12 +2128,18 @@
     if (!laserTrail) return;
     if (!trailLastOn) return;
     trailLastOn = false;
+    if (isPresenter && trailHoldMode && heldOpenStroke) {
+      heldOpenStroke = false;
+      heldSchedule(0); // 획 끝: 포인터 on:false 가 나간 뒤 유지 스냅샷을 바로 올린다
+    }
     if (trailPoints.length > 0 && trailPoints[trailPoints.length - 1] !== null) trailPoints.push(null);
     if (trailPoints.length > 0) trailKick();
   }
   function clearLaserTrail() {
     trailPoints.length = 0;
     trailLastOn = false;
+    heldLiveCount = 0;
+    heldRemote.active = false; heldRemote.page = -1; heldRemote.ver = 0; heldRemote.n = 0;
     if (trailRaf !== null) {
       try { cancelAnimationFrame(trailRaf); } catch (err) {}
       trailRaf = null;
@@ -2127,6 +2163,13 @@
       for (var i = 0; i < trailPoints.length; i++) {
         if (trailPoints[i]) trailPoints[i].held = true;
       }
+      if (isPresenter) {
+        // 발표자: 이미 그린 궤적도 유지 스냅샷의 첫 획들로 가져와 중간 입장 시청자에게 보인다
+        heldCaptureTrail();
+        if (heldPointCount > 0) heldSchedule(0);
+      } else {
+        heldLiveCount = heldTrailCount(); // 시청자: 방금 유지로 바뀐 실시간 궤적 수
+      }
       if (trailPoints.length > 0) trailKick();
     } else {
       clearLaserTrail(); // 유지 해제: 남겨 둔 궤적을 즉시 지운다
@@ -2148,6 +2191,7 @@
     ptrSend.active = false;
     hideLocalLaser();
     ptrBatchReset();
+    heldClearLocal(); // 유지 해제: 유지 스냅샷(/held.json)도 active:false 로 지운다
     if (isPresenter && pin) sendPointer(ptrSend.x, ptrSend.y, false, true);
   }
   function setHoldCtrl(down) {
@@ -2180,11 +2224,307 @@
     remoteHoldActive = false;
     ptrBatchReset();
     setTrailHoldMode(false);
+    heldRemote.active = false; heldRemote.page = -1; heldRemote.ver = 0; heldRemote.n = 0;
+    heldLiveCount = 0;
+    heldClearLocal(); // 유지 중이었으면 held.json 도 비운다
   }
   function penSideButton(e) {
     if (!e) return false;
     if (typeof e.buttons === 'number' && (e.buttons & PEN_SIDE_BUTTON_MASK) !== 0) return true;
     return e.button === 5;
+  }
+
+  // ── 유지(Ctrl-held) 필기 스냅샷 — 중간 입장·새로고침 시청자용 /live/voice/held.json ──
+  // 발표자가 Ctrl 을 누른 채 그려서 화면에 붙잡아 둔 획을 획별 [x,y,x,y,...] 로 모아
+  // 가벼운 별도 노드(/held.json)에 올린다. 나중에 들어오거나 새로고침한 시청자는 이 스냅샷을
+  // 바로 그려서 1팀 같은 필기를 놓치지 않는다. 유지를 풀거나 페이지를 바꾸면 active:false 로 지운다.
+  function heldCaptureTrail() {
+    if (!isPresenter) return;
+    heldStrokes = [];
+    heldPointCount = 0;
+    heldOpenStroke = false;
+    var cur = null;
+    for (var i = 0; i < trailPoints.length; i++) {
+      var pt = trailPoints[i];
+      if (!pt) { cur = null; continue; }
+      if (!cur) { cur = []; heldStrokes.push(cur); }
+      cur.push(Math.round(pt.x * 10000) / 10000, Math.round(pt.y * 10000) / 10000);
+      heldPointCount++;
+    }
+    heldOpenStroke = !!(cur && trailLastOn);
+    heldPrune();
+  }
+  function heldPrune() {
+    while (heldPointCount > HELD_MAX_PTS) {
+      if (heldStrokes.length > 1) {
+        var removed = heldStrokes.shift();
+        heldPointCount -= Math.floor((removed ? removed.length : 0) / 2);
+        continue;
+      }
+      // 획 하나가 상한을 넘으면 그 획의 앞쪽 점부터 덜어 낸다
+      var st = heldStrokes[0];
+      if (!st || st.length < 4) break;
+      var cut = Math.max(2, Math.min(st.length - 2, (heldPointCount - HELD_MAX_PTS) * 2));
+      if (cut % 2) cut++;
+      if (cut > st.length - 2) cut = st.length - 2 - ((st.length - 2) % 2);
+      if (cut < 2) break;
+      st.splice(0, cut);
+      heldPointCount -= Math.floor(cut / 2);
+    }
+    if (heldPointCount < 0) heldPointCount = 0;
+    if (heldStrokes.length === 0) heldOpenStroke = false;
+  }
+  function heldPayloadStrokes() {
+    var out = [];
+    for (var i = 0; i < heldStrokes.length; i++) {
+      if (heldStrokes[i] && heldStrokes[i].length >= 2) out.push(heldStrokes[i].slice(0));
+    }
+    return out;
+  }
+  function fbPutHeld(payload, keepalive, onOk, onFail) {
+    if (!firebaseUrl || typeof fetch !== 'function') { if (onFail) onFail(new Error('fetch 없음')); return; }
+    var url = firebaseUrl + CONFIG.fbRoot + '/held.json';
+    var settled = false;
+    function done(ok, val) {
+      if (settled) return;
+      settled = true;
+      if (ok) { if (onOk) onOk(val); }
+      else { if (onFail) onFail(val); }
+    }
+    try {
+      var opts = { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) };
+      if (keepalive) opts.keepalive = true;
+      fetch(url, opts).then(function (resp) {
+        if (!resp || !resp.ok) { done(false, new Error('HTTP ' + (resp ? resp.status : 0))); return; }
+        done(true, resp);
+      })['catch'](function (err) {
+        done(false, err || new Error('network error'));
+      });
+    } catch (err) {
+      done(false, err);
+    }
+  }
+  function heldBuildPayload() {
+    heldSend.ver = (heldSend.ver || 0) + 1;
+    var now = Date.now();
+    var active = !!(localHoldActive && heldPointCount > 0);
+    if (!active) return { active: false, page: myIdx, ts: now, ver: heldSend.ver };
+    return {
+      active: true, page: myIdx, ts: now, ver: heldSend.ver,
+      n: heldPointCount, open: heldOpenStroke ? 1 : 0,
+      strokes: heldPayloadStrokes()
+    };
+  }
+  function scheduleHeldRetry() {
+    if (!isPresenter || !pin || !firebaseUrl) return;
+    if (heldSend.retryTimer) return;
+    if (heldSend.retryCount >= 3) { heldSend.retryCount = 0; return; }
+    var delay = 200 * Math.pow(2, heldSend.retryCount);
+    heldSend.retryCount++;
+    heldSend.retryTimer = setTimeout(function () {
+      heldSend.retryTimer = null;
+      if (!isPresenter || !pin || !firebaseUrl) return;
+      flushHeld();
+    }, delay);
+  }
+  // 발표자: 유지 중 획이 바뀌면 스냅샷을 다시 올린다.
+  // immediate 가 있으면(0=다음 tick) 바로 시도하고, 없으면 HELD_SEND_MIN_MS 간격을 지킨다.
+  // 한 획을 아주 길게 그리는 중에는 force 로 포인터를 한 번 따라잡게 한 뒤 스냅샷으로 대체한다.
+  function heldSchedule(immediate) {
+    if (!isPresenter || !pin || !firebaseUrl) return;
+    heldSend.dirty = true;
+    if (immediate !== undefined) {
+      if (heldSend.timer) { clearTimeout(heldSend.timer); heldSend.timer = null; }
+      heldSend.force = !!heldOpenStroke;
+      heldSend.want = true;
+      heldSend.timer = setTimeout(function () { heldSend.timer = null; flushHeld(); }, Math.max(0, Number(immediate) || 0));
+      return;
+    }
+    if (heldSend.timer || heldSend.want) return;
+    var wait = HELD_SEND_MIN_MS - (Date.now() - (heldSend.last || 0));
+    if (wait < HELD_SEND_MIN_MS / 2) wait = HELD_SEND_MIN_MS;
+    heldSend.timer = setTimeout(function () {
+      heldSend.timer = null;
+      if (heldOpenStroke) heldSend.force = true;
+      heldSend.want = true;
+      flushHeld();
+    }, wait);
+  }
+  // held.json PUT 은 포인터 스트림이 완전히 빠진 뒤에 보낸다(직렬화).
+  // 그래야 시청자가 이미 받은 pts 뒤에 스냅샷이 와서 중복 필기 없이 한 번만 대체된다.
+  // 긴 획 도중(force)에는 아직 안 나간 중간 좌표 배치를 스냅샷이 대신하도록 버린다.
+  function flushHeld() {
+    if (!isPresenter || !pin || !firebaseUrl) return;
+    if (heldSend.timer) { clearTimeout(heldSend.timer); heldSend.timer = null; }
+    if (!heldSend.want) return;
+    if (heldSend.inflight) {
+      if (Date.now() - (heldSend.inflightAt || 0) < 5000) return; // 성공 콜백이 다시 부른다
+      heldSend.inflight = false;
+    }
+    if (ptrSend.inflight && Date.now() - (ptrSend.inflightAt || 0) < 5000) return; // 포인터 PUT 이 끝나면 성공 콜백이 다시 부른다
+    var supersede = false;
+    if (ptrSend.dirty || ptrSend.timer) {
+      if (!heldSend.force) return; // 아직 안 나간 중간 좌표가 다 나간 뒤에 보낸다
+      supersede = true;
+    }
+    heldSend.want = false;
+    heldSend.force = false;
+    heldSend.dirty = false;
+    if (heldSend.retryTimer) { clearTimeout(heldSend.retryTimer); heldSend.retryTimer = null; }
+    heldSend.last = Date.now();
+    var payload = heldBuildPayload();
+    if (supersede) {
+      // 스냅샷이 지금 배치에 남은 중간 좌표까지 모두 담으므로, 아직 안 나간 배치는 버린다(중복 방지)
+      if (ptrSend.timer) { clearTimeout(ptrSend.timer); ptrSend.timer = null; }
+      ptrBatch.length = 0;
+      ptrStrokeActive = heldOpenStroke;
+      ptrSend.dirty = false;
+    }
+    heldSend.inflight = true;
+    heldSend.inflightAt = Date.now();
+    fbPutHeld(payload, false, function () {
+      heldSend.inflight = false;
+      heldSend.retryCount = 0;
+      heldSend.onServerActive = !!payload.active;
+      if (heldSend.want) { flushHeld(); return; }
+      if (ptrSend.dirty && !ptrSend.inflight) { ptrSend.dirty = false; flushPointer(); }
+    }, function () {
+      heldSend.inflight = false;
+      heldSend.want = true;
+      scheduleHeldRetry();
+      if (ptrSend.dirty && !ptrSend.inflight) { ptrSend.dirty = false; flushPointer(); }
+    });
+  }
+  // 유지 해제·페이지 변경·모드 종료: 로컬 유지 획을 비우고 서버 held.json 도 비우게 한다
+  function heldClearLocal() {
+    var had = heldPointCount > 0 || heldSend.onServerActive;
+    heldStrokes = [];
+    heldPointCount = 0;
+    heldOpenStroke = false;
+    heldSend.force = false;
+    if (had && isPresenter && pin && firebaseUrl) heldSchedule(0);
+  }
+  // 탭을 떠날 때(keepalive) held.json 을 바로 비운다 — 새로고침으로 유지 필기가 남지 않게
+  function heldClearKeepalive() {
+    if (!isPresenter || !pin || !firebaseUrl) return;
+    if (!(heldPointCount > 0 || heldSend.onServerActive)) return;
+    heldStrokes = [];
+    heldPointCount = 0;
+    heldOpenStroke = false;
+    heldSend.ver = (heldSend.ver || 0) + 1;
+    heldSend.onServerActive = false;
+    fbPutHeld({ active: false, page: myIdx, ts: Date.now(), ver: heldSend.ver }, true);
+  }
+
+  // ── 시청자: 발표자의 유지 스냅샷 반영 ─────────────────
+  function heldNumArray(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (!raw || typeof raw !== 'object') return null;
+    var keys = Object.keys(raw), out = [];
+    for (var i = 0; i < keys.length; i++) {
+      var k = Number(keys[i]);
+      if (!isFinite(k) || k < 0) continue;
+      out[k] = raw[keys[i]];
+    }
+    return out.length > 0 ? out : null;
+  }
+  function heldStrokesArray(raw) {
+    var outer = heldNumArray(raw);
+    var out = [];
+    if (!outer) return out;
+    for (var i = 0; i < outer.length; i++) {
+      var st = heldNumArray(outer[i]);
+      if (!st || st.length < 2) continue;
+      var pts = [];
+      for (var k = 0; k + 1 < st.length; k += 2) {
+        var nx = Number(st[k]), ny = Number(st[k + 1]);
+        if (!isFinite(nx) || !isFinite(ny)) continue;
+        pts.push(clamp01(nx), clamp01(ny));
+      }
+      if (pts.length >= 2) out.push(pts);
+    }
+    return out;
+  }
+  function heldTrailCount() {
+    var n = 0;
+    for (var i = 0; i < trailPoints.length; i++) if (trailPoints[i] && trailPoints[i].held) n++;
+    return n;
+  }
+  function heldRenderSnapshot(strokes, snapN, open) {
+    var now = Date.now();
+    if (!remoteHoldActive) {
+      remoteHoldActive = true;
+      if (!trailHoldMode) setTrailHoldMode(true);
+    } else if (!trailHoldMode) {
+      trailHoldMode = true;
+    }
+    trailPoints.length = 0;
+    trailLastOn = false;
+    for (var i = 0; i < strokes.length; i++) {
+      var st = strokes[i];
+      if (trailPoints.length > 0) trailPoints.push(null); // 획 사이는 잇지 않는다
+      for (var k = 0; k + 1 < st.length; k += 2) {
+        trailPoints.push({ x: clamp01(st[k]), y: clamp01(st[k + 1]), t: now, held: true });
+      }
+    }
+    if (trailPoints.length > LASER_TRAIL_HOLD_MAX_PTS) trailPoints.splice(0, trailPoints.length - LASER_TRAIL_HOLD_MAX_PTS);
+    trailLastOn = !!(open && trailPoints.length > 0 && trailPoints[trailPoints.length - 1] !== null);
+    heldLiveCount = snapN;
+    heldRemote.active = true;
+    heldRemote.n = snapN;
+    trailKick();
+  }
+  // applyFirebaseLive 에서 매번 호출된다 — 스냅샷이 새로울 때만 궤적을 대체한다(중복 방지)
+  // pointerHeld: 발표자 포인터 상태(h:1). 해제(h:0) 뒤에 옛 스냅샷이 다시 그려지지 않게 한다.
+  function heldApplyRemote(raw, pointerHeld) {
+    if (isPresenter) return;
+    if (isViewerLocked()) return; // 잠금 중에는 유지 필기를 그리지 않는다 (해제 뒤 applyFirebaseLive 가 다시 반영)
+    var h = (raw && typeof raw === 'object') ? raw : null;
+    var active = !!(h && h.active);
+    if (!active) {
+      // 발표자가 유지를 풀었거나 페이지를 바꿨다 → 스냅샷으로 그린 유지 궤적을 즉시 지운다
+      if (heldRemote.active) {
+        heldRemote.active = false; heldRemote.page = -1; heldRemote.ver = 0; heldRemote.n = 0;
+        if (remoteHoldActive) { remoteHoldActive = false; setTrailHoldMode(false); }
+        else clearLaserTrail();
+      }
+      return;
+    }
+    if (pointerHeld === false) return; // 포인터가 이미 유지 해제(h:0)면 옛 스냅샷을 다시 그리지 않는다
+    var hpage = Number(h.page);
+    if (!isFinite(hpage)) hpage = 0;
+    if (hpage !== myIdx) {
+      // 다른 페이지의 유지 필기다 — 이 화면에 그려 둔 스냅샷이 있으면 지운다
+      if (heldRemote.active) {
+        heldRemote.active = false; heldRemote.page = -1; heldRemote.ver = 0; heldRemote.n = 0;
+        if (remoteHoldActive) { remoteHoldActive = false; setTrailHoldMode(false); }
+        else clearLaserTrail();
+      }
+      return;
+    }
+    var hver = Number(h.ver) || 0;
+    if (heldRemote.active && heldRemote.page === hpage && hver === heldRemote.ver) return; // 이미 반영한 스냅샷
+    var strokes = heldStrokesArray(h.strokes);
+    var snapN = Number(h.n);
+    if (!isFinite(snapN) || snapN < 0) {
+      snapN = 0;
+      for (var i = 0; i < strokes.length; i++) snapN += Math.floor(strokes[i].length / 2);
+    }
+    if (snapN <= 0 || strokes.length === 0) return;
+    if (heldRemote.active && snapN <= heldLiveCount) {
+      // 이 시청자가 이미 실시간으로 그린 양보다 새 점이 없으면 다시 그리지 않는다
+      heldRemote.page = hpage; heldRemote.ver = hver; heldRemote.n = snapN;
+      return;
+    }
+    heldRemote.page = hpage; heldRemote.ver = hver;
+    heldRenderSnapshot(strokes, snapN, !!(h && Number(h.open)));
+  }
+  // 잠금·모드 전환 때 시청자 화면의 유지 필기를 지우고 상태를 되돌린다
+  function heldResetRemoteView() {
+    remoteHoldActive = false;
+    if (trailHoldMode) setTrailHoldMode(false); else clearLaserTrail();
+    heldRemote.active = false; heldRemote.page = -1; heldRemote.ver = 0; heldRemote.n = 0;
+    heldLiveCount = 0;
   }
 
   // ── 레이저 포인터 ────────────────────────────────────
@@ -2274,6 +2614,8 @@
       if (Date.now() - (ptrSend.inflightAt || 0) < 5000) { ptrSend.dirty = true; return; }
       ptrSend.inflight = false;
     }
+    // 유지 스냅샷 PUT 이 나가는 동안에는 포인터 PUT 을 잠시 세워 둔다 (도착 순서 보장 → 중복 필기 방지)
+    if (heldSend.inflight && Date.now() - (heldSend.inflightAt || 0) < 5000) { ptrSend.dirty = true; return; }
     if (ptrSend.retryTimer) { clearTimeout(ptrSend.retryTimer); ptrSend.retryTimer = null; }
     ptrSend.dirty = false;
     ptrSend.last = Date.now();
@@ -2301,13 +2643,16 @@
       if (mySeq !== ptrSend.seq) return; // 그사이 새 전송이 시작됨
       ptrSend.inflight = false;
       ptrSend.retryCount = 0;
-      if (ptrSend.dirty) { ptrSend.dirty = false; flushPointer(); }
+      if (heldSend.want && !heldSend.inflight && (heldSend.force || !ptrSend.dirty)) flushHeld(); // 유지 스냅샷 차례 (긴 획은 배치를 대신함)
+      else if (ptrSend.dirty) { ptrSend.dirty = false; flushPointer(); }
+      else if (heldSend.want && !heldSend.inflight) flushHeld(); // 포인터가 다 빠진 뒤 유지 스냅샷 전송
     }, function () {
       if (mySeq !== ptrSend.seq) return;
       ptrSend.inflight = false;
       // 실패한 PUT 에 실렸던 중간 좌표는 순서를 지켜 다음 재전송 배치 앞에 다시 넣는다
       if (sentPts && sentPts.length) ptrBatch = sentPts.concat(ptrBatch);
       schedulePointerRetry();
+      if (heldSend.want && !heldSend.inflight && (heldSend.force || !ptrSend.dirty)) flushHeld();
     });
   }
   function sendPointer(x, y, on, force) {
@@ -2448,6 +2793,7 @@
     fbSend('view', { s: 1, cx: 0.5, cy: 0.5, ts: Date.now() });
     // 페이지 변경의 포인터 초기화도 같은 직렬 큐로 보낸다 (진행 중 on:true 가 뒤에 도착하지 않게)
     ptrBatchReset(); // 이전 페이지의 못 보낸 중간 좌표는 새 페이지에 그리지 않는다
+    heldClearLocal(); // 이전 페이지의 유지 필기 스냅샷도 비운다
     sendPointer(0.5, 0.5, false, true);
   }
 
@@ -2586,6 +2932,7 @@
     }
     srv = st;
     syncViewerAccessFromFb();
+    st.held = (fbLive.held && typeof fbLive.held === 'object') ? fbLive.held : null;
     if (!isPresenter) {
       if (isViewerLocked()) {
         // 잠금 해제 전에는 이미지·포인터·음성 정보를 화면에 반영하지 않는다
@@ -2601,6 +2948,7 @@
       }
       applyRemoteView(st.view);
       updatePointer(st.pointer);
+      heldApplyRemote(st.held, !!(st.pointer && st.pointer.h)); // 발표자가 붙잡아 둔 유지 필기(중간 입장·새로고침 시청자용)
       updateVoiceUI();
     } else {
       // 발표자 본인 화면: Firebase 에서 되돌아온 에코로 로컬 화면·레이저를 흔들지 않는다
@@ -4539,8 +4887,8 @@
       }
     });
     // 페이지를 떠날 때 내 접속 항목을 바로 지운다 (다음 하트비트를 기다리지 않게, 실패해도 무시)
-    window.addEventListener('pagehide', function () { deleteOwnPresence(); });
-    window.addEventListener('beforeunload', function () { deleteOwnPresence(); });
+    window.addEventListener('pagehide', function () { heldClearKeepalive(); deleteOwnPresence(); });
+    window.addEventListener('beforeunload', function () { heldClearKeepalive(); deleteOwnPresence(); });
 
     if (window.ResizeObserver) {
       try {
